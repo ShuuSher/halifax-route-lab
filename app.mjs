@@ -1,3 +1,5 @@
+import {EMPIRICAL_PROFILE,profileOptions,weightedRoadTime} from './speed-profiles.mjs';
+
 // Browser-compatible routing core. Distances are metres; times are seconds.
 function distance(a, b) {
   const rad = Math.PI / 180;
@@ -90,12 +92,13 @@ function segmentEdges(graph, edgeId) {
 
 function route(graph, start, target, {
   algorithm = 'dijkstra', objective = 'fastest', closedEdges = [],
-  slowdowns = {}, intersectionDelayS = 0, intersectionDelays = null, trace = false,
+  slowdowns = {}, intersectionDelayS = 0, intersectionDelays = null, roadTimeFactor = 1, trace = false,
 } = {}) {
   if (!['dijkstra', 'astar', 'greedy'].includes(algorithm)) throw new Error('Unknown algorithm');
   if (!['fastest', 'shortest'].includes(objective)) throw new Error('Unknown objective');
   if (!graph.nodes.has(start) || !graph.nodes.has(target)) throw new Error('Unknown endpoint');
   if (!Number.isFinite(intersectionDelayS) || intersectionDelayS < 0) throw new Error('Invalid delay');
+  if (!Number.isFinite(roadTimeFactor) || roadTimeFactor <= 0) throw new Error('Invalid road-time correction');
   if (intersectionDelays && Object.values(intersectionDelays).some(v => !Number.isFinite(v) || v < 0)) throw new Error('Invalid intersection delay');
   const closed = new Set(closedEdges);
   for (const id of closed) if (!graph.edges.has(id)) throw new Error('Unknown closure edge');
@@ -106,7 +109,7 @@ function route(graph, start, target, {
   }
   const began = performance.now(), events = [], expanded = [];
   const heuristic = id => distance(graph.nodes.get(id), graph.nodes.get(target))
-    * (algorithm === 'greedy' ? 1 : objective === 'shortest' ? graph.distanceBound : graph.timeBound);
+    * (algorithm === 'greedy' ? 1 : objective === 'shortest' ? graph.distanceBound : graph.timeBound * roadTimeFactor);
   const delay = e => {
     if (e.to === target) return 0;
     const n = graph.nodes.get(e.to);
@@ -114,7 +117,7 @@ function route(graph, start, target, {
     if (intersectionDelays) return intersectionDelays[n.intersection_type] ?? 0;
     return (graph.neighbours.get(e.to)?.size ?? 0) >= 3 ? intersectionDelayS : 0;
   };
-  const travel = e => e.base_time_s / (1 - (slowdowns[e.id] ?? 0) / 100);
+  const travel = e => weightedRoadTime(e.base_time_s, roadTimeFactor, slowdowns[e.id] ?? 0);
   const time = e => travel(e) + delay(e);
   const cost = e => objective === 'shortest' ? e.distance_m : time(e);
   const priority = (id, g) => algorithm === 'dijkstra' ? g
@@ -443,7 +446,7 @@ function fullModelHTML({graph,baseGraph,result,baseline,results,start,target,opt
     'A permitted outgoing edge can depend on how the car entered a junction. At restricted junctions, reaching the same vertex by two incoming roads may create two distinct search states.',
     'Controlled example: arriving at junction J along edge a prohibits J → K, but arriving along edge b permits it. The search must keep (J, a) and (J, b) separate.',
     '1 junction, 2 arrival states, and different legal onward choices (counts). Unique vertices explored and total search states are therefore not interchangeable.'));
-  return '<p class="hint">Worked examples update with the last calculated route. During a drag, values remain those of the last completed calculation. Fallback examples are explicitly labelled. Displayed values are rounded; routing uses stored precision.</p>'+parts.join('');
+  return (opts.roadTimeFactor!==1?'<p class="hint"><strong>Experimental model enabled:</strong> road travel times are multiplied by '+n(opts.roadTimeFactor,4)+' and eligible traffic-signal arrivals add '+n(EMPIRICAL_PROFILE.signalDelayS,2)+' s each. Displayed OSM speeds remain the original road-model inputs; corrected effective speeds are not posted limits or measured road-by-road speeds.</p>':'')+'<p class="hint">Worked examples update with the last calculated route. During a drag, values remain those of the last completed calculation. Fallback examples are explicitly labelled. Displayed values are rounded; routing uses stored precision.</p>'+parts.join('');
 }
 
 
@@ -539,9 +542,9 @@ class RouteSession {
     return this.attached;
   }
   get(options={}){
-    const {algorithm='dijkstra',objective='fastest',trace=false,closedEdges=[],slowdowns={},intersectionDelays=null}=options;
+    const {algorithm='dijkstra',objective='fastest',trace=false,closedEdges=[],slowdowns={},intersectionDelays=null,roadTimeFactor=1}=options;
     const typedDelays=intersectionDelays&&(Object.values(intersectionDelays).some(Boolean)||(options.intersectionDelayS??0)!==0)?intersectionDelays:null;
-    const key=JSON.stringify([algorithm,objective,closedEdges,slowdowns,typedDelays,options.intersectionDelayS??0]);
+    const key=JSON.stringify([algorithm,objective,closedEdges,slowdowns,typedDelays,options.intersectionDelayS??0,roadTimeFactor]);
     const cached=this.cache.get(key);
     if(cached&&(!trace||cached.traced)){this.stats.hits++;return cached.result;}
     const {graph,start,target}=this.attached,result=route(graph,start,target,{...options,algorithm,objective,trace});this.stats.searches++;
@@ -593,7 +596,7 @@ const minuteSeconds = n => Math.floor(Math.round(n)/60) + 'm ' + (Math.round(n)%
 const formatT = n => n === null ? '—' : (n / 60).toFixed(2) + ' min (' + minuteSeconds(n) + ')';
 function status(text) { $('status').textContent = text; }
 function options() {
-  return { objective:state.objective, ...disruptionOptions(graph,state.disruptions), intersectionDelays:state.delays };
+  return { objective:state.objective, ...disruptionOptions(graph,state.disruptions), ...profileOptions($('model').value,state.delays) };
 }
 function stop() { state.playing = false; cancelAnimationFrame(frame); $('play').textContent = '▶ Replay search'; }
 function stopDrive() { cancelAnimationFrame(driveFrame); state.driving=false; state.car=null; $('drive').textContent='▶ Start Drive';$('drive').disabled=!state.results[state.algorithm]?.found; }
@@ -628,7 +631,7 @@ function calculate(presentationOnly=false) {
   const changed=optimal.found!==base.found || (optimal.found && optimal.edgeIds.join('|')!==base.edgeIds.join('|'));
   $('result-algorithm').textContent=names[state.algorithm];
   $('result-disruptions').textContent=state.disruptions.filter(d=>d.kind==='slowdown').length+' slowdowns · '+state.disruptions.filter(d=>d.kind==='closure').length+' closures';
-  $('result-model').textContent=state.delays?'Intersection Delays':'Basic';
+  $('result-model').textContent=$('model').value==='calibrated'?'Experimental: speeds + signals':state.delays?'Intersection Delays':'Basic';
   $('result-change').textContent=!base.found?'Baseline unavailable':!optimal.found?'No route under these conditions':changed?'Optimal route changed':'Optimal route unchanged';
   $('result-change').title='Compares Dijkstra paths under the current conditions with the Basic, undisrupted optimum. Equal-cost alternative paths may exist.';
   $('change').textContent = result.found && base.found && base.cost > 0 ? ((result.cost / base.cost - 1) * 100).toFixed(1) + '%' : '—';
@@ -675,7 +678,8 @@ function roadMath() {
   const e=baseGraph?.edges.get(state.selected);
   if(!e){$('road-math').textContent='Select a road to see its distance, speed source and travel-time calculation.';return;}
   const section=sectionIndex.byEdge.get(e.id),disruption=state.disruptions.find(d=>d.key===section.id),p=disruption?.kind==='slowdown'?disruption.percent:0;
-  const v=e.speed_kmh*(1-p/100),t=3.6*e.distance_m/v;
+  const roadTimeFactor=profileOptions($('model').value,state.delays).roadTimeFactor;
+  const v=e.speed_kmh*(1-p/100)/roadTimeFactor,t=weightedRoadTime(e.base_time_s,roadTimeFactor,p);
   const representatives=section.representativeIds.map(id=>baseGraph.edges.get(id)),speeds=[...new Set(representatives.map(e=>e.speed_kmh))].sort((a,b)=>a-b);
   const sectionTime=representatives.reduce((sum,e)=>sum+e.base_time_s,0);
   $('road-math').textContent=section.name+' · '+section.type+' section · '+formatM(section.lengthM)+' · '+section.edgeIds.length+' directed edges'+
@@ -685,7 +689,8 @@ function roadMath() {
     '\nSection reference speeds: '+speeds.join(', ')+' km/h → '+speeds.map(v=>(v*(1-p/100)).toFixed(1)).join(', ')+' km/h.'+
     '\nSection reference time: '+sectionTime.toFixed(2)+' s → '+(sectionTime/(1-p/100)).toFixed(2)+' s (one representative direction per physical piece; not a complete itinerary).'+
     '\nSection speed sources: '+[...new Set(representatives.map(e=>e.speed_source==='osm_maxspeed'?'OSM tags':'road-type assumptions'))].join(' and ')+'.'+
-    '\nJunction delays are separate. A/B can use a fraction of an edge. Both available directions of the section are affected.';
+    '\nJunction delays are separate. A/B can use a fraction of an edge. Both available directions of the section are affected.'+
+    (roadTimeFactor!==1?'\nExperimental model time factor: '+roadTimeFactor.toFixed(4)+' (effective model speed '+(e.speed_kmh/roadTimeFactor).toFixed(2)+' km/h; NOT a posted speed limit). Signal arrival adds '+EMPIRICAL_PROFILE.signalDelayS.toFixed(2)+' s.':'');
 
 }
 function fitPoints(points) {
@@ -918,7 +923,7 @@ function wire() {
     state.disruptions=[];state.delays=null;state.algorithm='dijkstra';state.objective='fastest';state.placing=null;
     state.slot=null;state.editing=null;state.preview=null;$('update-slowdown').hidden=true;
     $('algorithm').value='dijkstra';$('objective').value='fastest';$('journey').value='0';$('slowdown').value='50';$('custom-slowdown').hidden=true;
-    $('delay-enabled').checked=false;$('model').value='basic';for(const id of ['delay','delay-stop','delay-signal']){$(id).value=0;$(id).disabled=true;}
+    $('delay-enabled').checked=false;$('model').value='basic';state.delays=null;for(const id of ['delay','delay-stop','delay-signal']){$(id).value=0;$(id).disabled=true;}
     $('street-names').checked=true;$('visualize').checked=false;$('road-details').checked=false;placing(null);$('gps').click();setComparison('algorithms');renderDisruptions();setSample(0);
   };
   $('route-segment').onchange = () => selectRoad($('route-segment').value || null);
@@ -941,8 +946,11 @@ function wire() {
   function delayChanged() {
     const values={ordinary:Number($('delay').value),stop:Number($('delay-stop').value),signal:Number($('delay-signal').value)};
     if (Object.values(values).some(v=>!Number.isFinite(v)||v<0||v>120)) { status('Choose delays between 0 and 120 seconds.'); return; }
-    for(const id of ['delay','delay-stop','delay-signal'])$(id).disabled=!$('delay-enabled').checked;
-    state.delays=$('delay-enabled').checked?values:null;calculate();
+    const mode=$('model').value;
+    for(const id of ['delay','delay-stop','delay-signal'])$(id).disabled=mode!=='delays';
+    state.delays=mode==='delays'?values:null;
+    $('calibration-note').hidden=mode!=='calibrated';
+    calculate();
   }
   $('model').onchange=()=>{$('delay-enabled').checked=$('model').value==='delays';delayChanged();};
   for(const id of ['delay-enabled','delay','delay-stop','delay-signal'])$(id).onchange=delayChanged;
